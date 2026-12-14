@@ -1,0 +1,44 @@
+#!/usr/bin/env bpftrace
+// 仿真链路单向时延测量（node-1-biz -> node-2-biz）
+// t0: dev_queue_xmit   dev="node-1-biz" len==98  业务容器发出 ICMP echo，进入仿真链路
+//     （veth 发送侧 skb->len 含 14 字节以太帧头）
+// t1: netif_rx         dev="node-2-biz" len==84  包从仿真链路出来，到达对端业务容器
+//     （veth 接收侧 skb->len 已剥离以太帧头；中间跳 emane0 的收包不匹配过滤，不会误配对）
+// 注：Ubuntu jammy bpftrace 0.14 二进制被 strip，BEGIN/END 不可用，用 interval 打印
+// 用法：sudo timeout -s INT 55 bpftrace /home/gtx/emane/latency.bt
+
+kprobe:dev_queue_xmit
+{
+  $skb = (struct sk_buff *)arg0;
+  if ($skb->dev->name == "node-1-biz" && $skb->len == 98) {
+    @t0 = nsecs;
+  }
+}
+
+kprobe:netif_rx
+{
+  $skb = (struct sk_buff *)arg0;
+  if ($skb->dev->name == "node-2-biz" && $skb->len == 84 && @t0) {
+    $d = (nsecs - @t0) / 1000;   // us
+    // 超过 100ms 视为陈旧配对，丢弃
+    if ($d > 0 && $d < 100000) {
+      @us = hist($d);
+      @cnt = count();
+      @min = min($d);
+      @max = max($d);
+    }
+    delete(@t0);
+  }
+}
+
+interval:s:10
+{
+  printf("\n=== 单向时延直方图（微秒）===\n");
+  print(@us);
+  printf("样本数: ");
+  print(@cnt);
+  printf("最小(us): ");
+  print(@min);
+  printf("最大(us): ");
+  print(@max);
+}

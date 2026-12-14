@@ -127,6 +127,34 @@ biz: mgen/ping → IP 栈(10.10.0.N) → olsrd → veth
 EMANE 的实时仿真线程需要 `SCHED_FIFO`，throttling 会导致仿真时间漂移。
 容器通过 `cap_add: SYS_NICE` 获得设置实时优先级的权限。
 
+## 性能观测：eBPF 逐包时延测量
+
+`tools/latency.bt` 用 eBPF kprobe 测量单个数据包穿越仿真链路的**单向时延**：
+
+- t₀ = `dev_queue_xmit`（dev=`node-1-biz`）——包离开业务容器进入仿真链路
+- t₁ = `netif_rx`（dev=`node-2-biz`）——包离开仿真链路到达对端业务容器
+- 过滤 ICMP echo（发送侧 skb->len=98 含以太头 / 接收侧=84 已剥离），
+  排除 olsrd 与 OTA 组播噪声；同宿主机时钟同源，差值即链路时延
+
+```bash
+# 实验运行中（letce2 docker start 之后）：
+sudo timeout -s INT 55 bpftrace tools/latency.bt &
+docker exec letce2-node-1-biz ping -c 200 -i 0.2 10.10.0.2
+```
+
+实测基线（200 样本，默认 pathloss，见
+`tools/latency-result-200pkt.txt`）：单向时延 **541–693 μs**，全部落在
+[512μs, 1ms) 桶内无长尾；ping RTT 1.229ms ≈ 2×单向，交叉验证一致。
+
+实现过程中确认的三个内核行为（Ubuntu 22.04 / kernel 5.15）：
+
+1. Ubuntu jammy 的 bpftrace 0.14 二进制被 strip，BEGIN/END 探针不可用，
+   改用 `interval` 定期输出
+2. tracepoint 的 `name` 字段是 `__data_loc` 变长字符串，旧版 bpftrace
+   无法直接比较，改用 kprobe + BTF 读 `skb->dev->name`
+3. veth 收包路径走 `netif_rx`，不经过 `netif_receive_skb` tracepoint；
+   且 skb->len 在 veth 两侧不同（发送含 14B 以太头，接收已剥离）
+
 ## License
 
 BSD
