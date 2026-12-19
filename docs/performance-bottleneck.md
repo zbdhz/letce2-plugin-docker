@@ -137,6 +137,30 @@ flamegraph.pl --title "EMANE N=16 shared-channel saturation (130 Mbps delivered,
 3. **分配与锁开销约 8%**：`malloc`/`cfree`/`new` + `pthread_mutex_lock`，指向 OTA 处理路径中的频繁分配与互斥；可在保持语义的前提下做对象复用、批量处理和队列优化。
 4. **注意事项**：火焰图基于 frame pointer；系统库（如 libc）未全部带帧指针，少量跨 libc 的调用栈会截断（约 7.6% 浅栈），但不影响上述热点排序。
 
+### 3.5 MTU 对照实验（消除 IP 分片）
+
+模板支持给 OTA 网络配置 MTU（实验 cfg 中 `@bridge.0.mtu=9000`，渲染为 docker network 的 `com.docker.network.driver.mtu`）。对照设置：点对点拓扑、对内 70 dB / 跨对 150 dB、N=16（8 对）与 N=24（12 对）、每对 iperf3 UDP 30 Mbps × 15s、40 核不限核。
+
+**IP 分片/重组计数（iperf 期间增量）**：
+
+| 指标 | N=16 @1500 | N=16 @9000 | N=24 @1500 | N=24 @9000 |
+|---|---:|---:|---:|---:|
+| `FragOKs` | 171,220 | **0** | 244,656 | **0** |
+| `FragCreates` | 342,440 | **0** | 489,312 | **0** |
+| `ReasmOKs` | 2,568,300 | **0** | 5,627,088 | **0** |
+| `InReceives` 增量 | 5,316,264 | **2,746,292** | 11,516,821 | **6,022,175** |
+
+**吞吐与 CPU**：
+
+| 规模 | MTU | 聚合交付 | 每对均值（范围） | 打满率（理想=对数×16.55） | emane CPU |
+|---:|---:|---:|---:|---:|---:|
+| N=16 | 1500 | 132.23 Mbps | 16.53 (16.47–16.56) | ~99.9% | 8.62 核 |
+| N=16 | 9000 | 132.14 Mbps | 16.52 (16.43–16.61) | ~99.9% | **8.00 核（-7.2%）** |
+| N=24 | 1500 | 188.93 Mbps | 15.74 (15.73–15.77) | ~95.1% | 19.35 核 |
+| N=24 | 9000 | **193.20 Mbps** | **16.10** (16.07–16.13) | **~97.3%** | **18.66 核（-3.6%）** |
+
+结论：MTU 9000 完全消除了 OTA IP 分片/重组（分片计数清零，`InReceives` 约减半）；N=16 已达协议饱和，收益体现为 emane CPU 降低约 7.2%；N=24 接近 CPU 饱和，收益转化为聚合吞吐 +2.3%、每对打满率 95.1% → 97.3%，公平性与共享信道语义不变。仅改变 OTA 传输层 IP 分片，不改变 EMANE OTA 载荷和无线信道模型。
+
 ## 4. 改进方向
 
 1. **基准测试方法**：将仿真容器（emane）与业务/打流容器（biz/iperf3）分 cpuset，避免 RT 抢占把发送端饿死；统计口径使用“实际交付吞吐 vs 单对饱和值”。
@@ -145,7 +169,7 @@ flamegraph.pl --title "EMANE N=16 shared-channel saturation (130 Mbps delivered,
 4. **保持语义不变的前提下优化**：
    - 给仿真足够的 CPU（按 N 线性/超线性预留核数），并把 emane 与 biz/iperf 分 cpuset，避免 RT 调度饿死业务进程导致基准测试失真。
    - 在 EMANE 源码层优化共享信道处理的常量开销：加快 PHY 的路损/SNR/PCR 判定路径、减少跨 NEM 的冗余拷贝与重复计算、对 OTA 收包做批量/缓存友好处理（例如按源/目的预过滤），但不改变“所有同信道 NEM 都参与信道与干扰建模”的语义。
-   - 内核/组网层：减少 docker bridge/veth 多播复制与软中断开销（在保持 OTA 多播语义的前提下做批量分发、减少拷贝）；**优先验证提高 OTA 网络 MTU（如 9000）以消除 `ip_do_fragment`/`ip_defrag`（火焰图合计约 15% 样本）**，同时检查 `udp_sendmsg`/`ip_mc_output` 路径。
+   - 内核/组网层：减少 docker bridge/veth 多播复制与软中断开销（在保持 OTA 多播语义的前提下做批量分发、减少拷贝）；**已验证提高 OTA 网络 MTU 到 9000 可消除 `ip_do_fragment`/`ip_defrag`（N=24 吞吐 +2.3%，emane CPU -3.6%~-7.2%）**，剩余 `udp_sendmsg`/`ip_mc_output` 路径可继续评估批量收发。
    - 用户态热点：针对 `NEMQueuedLayer::processWorkQueue` / `OTAManager::processOTAMessage` / `processUpstreamPacket_i` 做无锁队列、对象复用、减少拷贝与批量处理（火焰图中 malloc/cfree/new + mutex 约 8%）。
    - 需要更大规模时，评估降低每个节点的仿真粒度（如只对关注区域内节点做完整 PHY 处理）必须非常谨慎，不能默认跳过真实的信道竞争/干扰判定。
 
@@ -156,4 +180,5 @@ flamegraph.pl --title "EMANE N=16 shared-channel saturation (130 Mbps delivered,
 - `tools/cpu_sampler.py`：按进程类别统计 CPU 核占用与每核利用率
 - `tools/scale-breakdown.bt`：分段时延 eBPF 脚本
 - `tools/breakdown.bt` / `tools/latency.bt`：早期单点时延与五段分解脚本
+- `tools/mtu-test.sh` / `tools/mtu_frag.py`：MTU 1500 vs 9000 对照实验（吞吐、CPU、IP 分片/重组计数）
 - 火焰图：[docs/flamegraph-n16.svg](flamegraph-n16.svg)（N=16 饱和流量，perf frame-pointer，24,595 样本）

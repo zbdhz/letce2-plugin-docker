@@ -89,4 +89,7 @@ networks:
     driver_opts:
       com.docker.network.bridge.name: ${bridge_opts.get('name','ota' + str(bridge_id))}
       com.docker.network.bridge.enable_ip_masquerade: "false"
+% if bridge_opts.get('mtu'):
+      com.docker.network.driver.mtu: "${bridge_opts['mtu']}"
+% endif
 % endfor
