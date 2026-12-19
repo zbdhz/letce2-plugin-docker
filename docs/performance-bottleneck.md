@@ -65,6 +65,18 @@
 | 16 | 8 | 53.45 Mbps | 6.68 | 3.07–12.85 | 9.75 | ❌ ~40% |
 | 24 | 12 | 39.30 Mbps | 3.28 | 0.81–7.07 | 6.11 | ❌ ~20% |
 
+### 3.2.1 解除 CPU 限制后的基线（40 核，不设 cpuset）
+
+为了区分“模型本身的 CPU 开销”和“4 核限制/RT 抢占”，在同一台 40 核机器上解除 CPU 限制重跑同样的点对点饱和测试：
+
+| N | 对数 | 4 核聚合交付 | 40 核聚合交付 | 40 核每对均值 | 40 核每对范围 | 打满率（理想=对数×16.55） |
+|---:|---:|---:|---:|---:|---:|---|
+| 8 | 4 | 60.45 Mbps | **67.25 Mbps** | 16.81 | 16.77–16.87 | ~101%（噪声内） |
+| 16 | 8 | 53.45 Mbps | **131.89 Mbps** | 16.49 | 16.42–16.55 | **99.6%** |
+| 24 | 12 | 39.30 Mbps | **189.05 Mbps** | 15.75 | 15.74–15.77 | **95.2%** |
+
+结论：解除核数限制后，N=8/16 基本线性打满，N=24 仍接近线性（约 95%，有轻微 CPU 竞争）。这确认了 4 核下的吞吐崩塌是 **CPU 资源不足 + RT 抢占** 导致的，而不是无线信道或点对点拓扑本身的问题；同时验证了 EMANE 共享信道 CPU 需求随规模增长（N=24 在 40 核上已出现约 5% 偏差）。
+
 ### 3.3 根因验证（N=16，8 对）
 
 1. **全部容器限 4 核（CPU 0-3）**，14s 采样：
@@ -84,12 +96,58 @@
    - 每对交付 12.33–12.39 Mbps，聚合 **98.93 Mbps**（约为 4 核的 2.13 倍）→ **CPU-bound 线性**
    - 采样 16 个 emane 进程各自 CPU：0.29–0.50 核/进程，合计 6.28 核（**所有节点都在处理所有对发出的 OTA 帧**，不只是自己那一对）
 
+### 3.4 火焰图剖析（N=16，饱和流量）
+
+**采样方法**：为了让 perf 可靠展开用户态调用栈，使用 `-g -O3 -Wall -Wextra -fno-omit-frame-pointer -fno-optimize-sibling-calls` 重新编译 EMANE 源码并制作 `emane-srcprof` 镜像（其余事件与官方版本一致）；N=16（8 对）点对点拓扑、40 核不限核、每对 `iperf3 -u -b 30M -t 10`；对全部 16 个 `emane` 进程采样：
+
+```bash
+perf record -F 199 --call-graph fp -p $(pgrep -d, -x emane) -- sleep 12
+perf script --symfs /proc/<emane-pid>/root -i perf.data \
+  | stackcollapse-perf.pl > emane-n16.folded
+flamegraph.pl --title "EMANE N=16 shared-channel saturation (130 Mbps delivered, 8 pairs, perf fp)" \
+  --width 1600 --fontsize 12 emane-n16.folded > docs/flamegraph-n16.svg
+```
+
+采样期间聚合交付 **129.86 Mbps**（与 40 核基线 131.89 Mbps 一致），共 **24,595 个样本**；火焰图见 [flamegraph-n16.svg](flamegraph-n16.svg)。
+
+**总体分布**：内核态相关路径占 **55.9%**（栈中出现 kernel 符号），纯用户态栈占 **44.1%**。
+
+**主要热点（inclusive，占全部样本比例）**：
+
+| 类别 | 符号 / 路径 | 占比 |
+|---|---|---:|
+| EMANE 用户态 | `NEMQueuedLayer::processWorkQueue` | **23.84%** |
+| EMANE 用户态 | `OTAManager::processOTAMessage` | **16.91%** |
+| EMANE 用户态 | `NEMQueuedLayer::handleProcessUpstreamPacket` | **15.29%** |
+| EMANE 用户态 | `FrameworkPHY::processUpstreamPacket_i` | **7.98%** |
+| 内核网络 | `udp_sendmsg` | **13.63%** |
+| 内核网络 | `net_rx_action`（软中断收包） | **13.20%** |
+| 内核网络 | `ip_mc_output`（多播输出路径） | **12.90%** |
+| 内核网络 | `ip_do_fragment`（IP 分片！） | **11.96%** |
+| 内核网络 | `dev_queue_xmit` | 5.14% |
+| 内核网络 | `ip_defrag`（接收侧重装） | 3.48% |
+| 内存分配 | `malloc` + `cfree` + `operator new` | 3.46% + 2.00% + 0.75% |
+| 锁竞争 | `pthread_mutex_lock` / `unlock` | 1.81% / 0.81% |
+| 系统调用返回 | `syscall_return_via_sysret` | 4.08%（self） |
+
+**解读**：
+
+1. **最大用户态热点是共享信道的 NEM 队列/OTA 报文处理**：`processWorkQueue`（23.84%）+ `processOTAMessage`（16.91%）+ `handleProcessUpstreamPacket`（15.29%），与“所有 NEM 都要处理每个同信道 OTA 帧”的模型开销直接对应。
+2. **内核协议栈占一半以上**：UDP 多播发送、软中断收包和 IP 分片/重组显著。`ip_do_fragment` 11.96% 是之前未注意到的优化点——OTA UDP 报文超过 docker bridge 默认 1500 MTU 导致每帧被分片；可通过提高 `ota1` / `backchan` 的 MTU（如 9000）消除分片，不改变共享信道语义。
+3. **分配与锁开销约 8%**：`malloc`/`cfree`/`new` + `pthread_mutex_lock`，指向 OTA 处理路径中的频繁分配与互斥；可在保持语义的前提下做对象复用、批量处理和队列优化。
+4. **注意事项**：火焰图基于 frame pointer；系统库（如 libc）未全部带帧指针，少量跨 libc 的调用栈会截断（约 7.6% 浅栈），但不影响上述热点排序。
+
 ## 4. 改进方向
 
 1. **基准测试方法**：将仿真容器（emane）与业务/打流容器（biz/iperf3）分 cpuset，避免 RT 抢占把发送端饿死；统计口径使用“实际交付吞吐 vs 单对饱和值”。
-2. **继续饱和所需的核数（线性外推）**：N=16 约需 8–9 核；N=24 约需 18–20 核（当前机器 40 核，解除 cpuset 限制可直接验证）。
-3. **架构优化（根治 O(N²)）**：为每个点对分配独立的 OTA 组播组或 `frequency`/信道，使跨对帧不进入所有 EMANE 容器，将 CPU 需求从 O(N²) 降到 O(N)。这需要调整 `emane-platform.xml` 的 `otamanagergroup`/`eventservicegroup` 或频率参数，并在 letce2 模板中支持按对分组。
-4. **源码级优化机会**：EMANE 对跨 NEM 帧的 PHY/pathloss 判定成本较高（实测约 40+ μs CPU/事件，含内核交付），可在源码中做批量处理、减少无效跨对判定或优化组播分发路径。
+2. **继续饱和所需的核数（线性外推）**：N=16 约需 8–9 核；N=24 约需 18–20 核（40 核解除 cpuset 实测 N=16 达 99.6%、N=24 达 95.2%）。
+3. **不能用“按对隔离 OTA 组播组/频率”来治本**：无线信道本身就是共享的，EMANE 把每帧 OTA 送达所有同信道 NEM，让每个 PHY 做路损/SNR 判定，这是**正确的共享信道语义**（载波监听/干扰/多址都需要它）。给每对分配独立 OTA 组播组或不同 frequency 相当于把节点放到了不同信道上，会破坏“同一信道、150 dB 跨对衰减”的实验正确性；只有在实验本身要建模多信道网络时，才应显式配置信道分配，那是场景设计而非性能补丁。因此 NEM 数 × 帧处理的 CPU 开销在共享信道模型下是固有成本，不能通过“隔离组播”消除。
+4. **保持语义不变的前提下优化**：
+   - 给仿真足够的 CPU（按 N 线性/超线性预留核数），并把 emane 与 biz/iperf 分 cpuset，避免 RT 调度饿死业务进程导致基准测试失真。
+   - 在 EMANE 源码层优化共享信道处理的常量开销：加快 PHY 的路损/SNR/PCR 判定路径、减少跨 NEM 的冗余拷贝与重复计算、对 OTA 收包做批量/缓存友好处理（例如按源/目的预过滤），但不改变“所有同信道 NEM 都参与信道与干扰建模”的语义。
+   - 内核/组网层：减少 docker bridge/veth 多播复制与软中断开销（在保持 OTA 多播语义的前提下做批量分发、减少拷贝）；**优先验证提高 OTA 网络 MTU（如 9000）以消除 `ip_do_fragment`/`ip_defrag`（火焰图合计约 15% 样本）**，同时检查 `udp_sendmsg`/`ip_mc_output` 路径。
+   - 用户态热点：针对 `NEMQueuedLayer::processWorkQueue` / `OTAManager::processOTAMessage` / `processUpstreamPacket_i` 做无锁队列、对象复用、减少拷贝与批量处理（火焰图中 malloc/cfree/new + mutex 约 8%）。
+   - 需要更大规模时，评估降低每个节点的仿真粒度（如只对关注区域内节点做完整 PHY 处理）必须非常谨慎，不能默认跳过真实的信道竞争/干扰判定。
 
 ## 5. 复现脚本
 
@@ -98,3 +156,4 @@
 - `tools/cpu_sampler.py`：按进程类别统计 CPU 核占用与每核利用率
 - `tools/scale-breakdown.bt`：分段时延 eBPF 脚本
 - `tools/breakdown.bt` / `tools/latency.bt`：早期单点时延与五段分解脚本
+- 火焰图：[docs/flamegraph-n16.svg](flamegraph-n16.svg)（N=16 饱和流量，perf frame-pointer，24,595 样本）
