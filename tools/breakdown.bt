@@ -1,0 +1,91 @@
+#!/usr/bin/env bpftrace
+// 仿真链路时延构成分解：五段流水线打点
+//
+// node-1-biz         node-1 EMANE 容器                node-2 EMANE 容器        node-2-biz
+//    │                    │                              │                      │
+// t0 │ dev_queue_xmit     │                              │                      │
+//    │──veth──►           │                              │                      │
+// t1 │              netif_rx(emane0)                     │                      │
+//    │              Raw Transport 收包                   │                      │
+// t2 │              Raw Transport → NEM 上行队列          │                      │
+//    │              PHY/MAC 处理 → OTA 发送               │                      │
+// t3 │                                           OTA → NEM PHY/MAC          │
+//    │                                           Raw Transport 下行发包      │
+// t4 │                                           dev_queue_xmit(emane0)     │
+//    │                                                    │──veth──►             │
+// t5 │                                                              netif_rx(node-2-biz)
+//
+// 用法：sudo timeout -s INT 55 bpftrace tools/breakdown.bt
+
+// t0: 业务容器发出（进入仿真链路）
+kprobe:dev_queue_xmit
+{
+  $skb = (struct sk_buff *)arg0;
+  if ($skb->dev->name == "node-1-biz" && $skb->len == 98) {
+    @t0 = nsecs;
+  }
+}
+
+// t1: EMANE 容器 raw transport 从 emane0 收到（veth 对端）
+kprobe:netif_rx
+{
+  $skb = (struct sk_buff *)arg0;
+  if ($skb->dev->name == "emane0" && $skb->len == 84 && @t0) {
+    @t1 = nsecs;
+  }
+}
+
+// t2/t3: OTA 组播套接字收发（UDP 45702）
+// emane 的 OTA 套接字绑定在 224.1.2.8:45702（无连接 UDP），按本地端口 skc_num 过滤
+kprobe:udp_sendmsg
+/ @t1 /
+{
+  $sk = (struct sock *)arg0;
+  if ($sk->__sk_common.skc_num == 45702) {
+    @t2 = nsecs;
+  }
+}
+
+kprobe:udp_queue_rcv_skb
+/ @t2 /
+{
+  $sk = (struct sock *)arg0;
+  if ($sk->__sk_common.skc_num == 45702) {
+    @t3 = nsecs;
+  }
+}
+
+// t4: 对端 EMANE 容器向 emane0 发包（raw transport 下行）
+kprobe:dev_queue_xmit
+{
+  $skb = (struct sk_buff *)arg0;
+  if ($skb->dev->name == "emane0" && $skb->len == 98 && @t3) {
+    @t4 = nsecs;
+  }
+}
+
+// t5: 对端业务容器收到（离开仿真链路）
+kprobe:netif_rx
+{
+  $skb = (struct sk_buff *)arg0;
+  if ($skb->dev->name == "node-2-biz" && $skb->len == 84 && @t4) {
+    // 分段统计（微秒）
+    @d01 = hist((@t1 - @t0) / 1000);   // veth 跨容器传输
+    @d12 = hist((@t2 - @t1) / 1000);   // raw transport → NEM → OTA 发送
+    @d23 = hist((@t3 - @t2) / 1000);   // OTA 组播传输
+    @d34 = hist((@t4 - @t3) / 1000);   // NEM 处理 → transport 下行
+    @d45 = hist((nsecs - @t4) / 1000); // veth 跨容器传输
+    @tot = hist((nsecs - @t0) / 1000); // 全程
+    delete(@t0); delete(@t1); delete(@t2); delete(@t3); delete(@t4);
+  }
+}
+
+interval:s:10
+{
+  printf("\n=== d01 veth(biz→emane) ===\n");  print(@d01);
+  printf("=== d12 transport→NEM→OTA ===\n");  print(@d12);
+  printf("=== d23 OTA 组播传输 ===\n");       print(@d23);
+  printf("=== d34 NEM→transport 下行 ===\n"); print(@d34);
+  printf("=== d45 veth(emane→biz) ===\n");    print(@d45);
+  printf("=== 全程 ===\n");                    print(@tot);
+}

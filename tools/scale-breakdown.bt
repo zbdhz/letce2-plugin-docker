@@ -1,0 +1,96 @@
+#!/usr/bin/env bpftrace
+// 规模化时延分解测量（node-1-biz -> node-2-biz，单包全链路分段）
+//
+// 帧长约定：ping 默认 56B payload
+//   veth TX: 98 (含 14B 以太头)   veth RX(emane0): 84
+//   emane0 下行 dev_queue_xmit: 98  node-2-biz netif_rx: 84
+//   OTA 报文长度随 NEM 数变化，不硬编码：在 t2 记录发送长度 @ota_len = arg2 + 8（含 8B UDP 头），
+//   t3 按该长度过滤，排除 OLSR 等其他 OTA 报文
+//
+// 分段（微秒）：
+//   d01  = t1 - t0   veth: biz -> emane 容器
+//   d12  = t2 - t1   transport 收包 -> NEM 处理 -> OTA 发送
+//   d23  = t3f - t2  OTA 组播首包到达
+//   dfan = t3l - t3f OTA 组播扇出扩散（首个监听者 -> 最后一个监听者，随节点数增长）
+//   d34  = t4 - t3f  从首个 OTA 到达 -> node-2 NEM 处理完并向下行 emane0 发包
+//   d45  = t5 - t4    veth: emane 容器 -> node-2-biz
+//   tot  = t5 - t0   全链路单向
+//
+// 用法：sudo timeout -s INT 50 bpftrace tools/scale-breakdown.bt
+
+// t0: 业务容器发出 ping 请求，进入仿真链路（新包开始时清空上一包状态）
+kprobe:dev_queue_xmit
+{
+  $skb = (struct sk_buff *)arg0;
+  if ($skb->dev->name == "node-1-biz" && $skb->len == 98) {
+    delete(@t1); delete(@t2); delete(@t3f); delete(@t3l); delete(@t4); delete(@ota_len);
+    @t0 = nsecs;
+  }
+}
+
+// t1: node-1 EMANE 容器 raw transport 从 emane0 收到
+kprobe:netif_rx
+{
+  $skb = (struct sk_buff *)arg0;
+  if ($skb->dev->name == "emane0" && $skb->len == 84 && @t0) {
+    @t1 = nsecs;
+  }
+}
+
+// t2: node-1 EMANE 通过 OTA 套接字（UDP 45702）发送
+kprobe:udp_sendmsg
+{
+  $sk = (struct sock *)arg0;
+  if (@t1 && $sk->__sk_common.skc_num == 45702) {
+    @t2 = nsecs;
+    @ota_len = arg2 + 8;   // 接收侧 skb->len 含 8B UDP 头
+  }
+}
+
+// t3: 所有节点 EMANE 监听 OTA 组播
+//     记录首个监听者 @t3f 与当前最后监听者 @t3l
+kprobe:udp_queue_rcv_skb
+{
+  $sk = (struct sock *)arg0;
+  $skb = (struct sk_buff *)arg1;
+  if (@t2 && $sk->__sk_common.skc_num == 45702 && $skb->len == @ota_len) {
+    if (@t3f == 0) { @t3f = nsecs; }
+    @t3l = nsecs;
+  }
+}
+
+// t4: node-2 EMANE 将帧向下行写入 emane0（raw transport 下行发包）
+kprobe:dev_queue_xmit
+{
+  $skb = (struct sk_buff *)arg0;
+  if ($skb->dev->name == "emane0" && $skb->len == 98 && @t3f) {
+    @t4 = nsecs;
+  }
+}
+
+// t5: node-2 业务容器收到（离开仿真链路），输出一条样本
+//     高流量下每 4 个包打印 1 条（降低 printf 开销），@scnt 记录完成的总样本数
+kprobe:netif_rx
+{
+  $skb = (struct sk_buff *)arg0;
+  if ($skb->dev->name == "node-2-biz" && $skb->len == 84 && @t4) {
+    $t5 = nsecs;
+    @scnt = @scnt + 1;
+    if (@scnt % 4 == 0) {
+      printf("SAMPLE %d %d %d %d %d %d %d\n",
+             (@t1 - @t0) / 1000,
+             (@t2 - @t1) / 1000,
+             (@t3f - @t2) / 1000,
+             (@t3l - @t3f) / 1000,
+             (@t4 - @t3f) / 1000,
+             ($t5 - @t4) / 1000,
+             ($t5 - @t0) / 1000);
+    }
+    delete(@t0); delete(@t1); delete(@t2); delete(@t3f); delete(@t3l); delete(@t4); delete(@ota_len);
+  }
+}
+
+interval:s:10
+{
+  printf("ALIVE %d COUNT %d\n", nsecs, @scnt);
+}

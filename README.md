@@ -155,6 +155,17 @@ docker exec letce2-node-1-biz ping -c 200 -i 0.2 10.10.0.2
 3. veth 收包路径走 `netif_rx`，不经过 `netif_receive_skb` tracepoint；
    且 skb->len 在 veth 两侧不同（发送含 14B 以太头，接收已剥离）
 
+## 规模化性能瓶颈分析
+
+规模实验（N=3/6/12/24，4 核 cpuset + 高流量）的完整定位报告见
+[docs/performance-bottleneck.md](docs/performance-bottleneck.md)：
+根因是 OTA 组播扇出导致的 O(N²) EMANE CPU 开销，叠加 EMANE 实时线程
+（SCHED_RR + `sched_rt_runtime_us=-1`）对同 cpuset 内 iperf3 的饿死，
+而非无线信道容量限制；含分段时延表、饱和带宽表、CPU 证据与改进方向。
+
+配套脚本：`tools/scale-test.sh`、`tools/bw-test.sh`、`tools/cpu_sampler.py`、
+`tools/scale-breakdown.bt`。
+
 ## License
 
 BSD
