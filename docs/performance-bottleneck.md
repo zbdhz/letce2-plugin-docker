@@ -161,6 +161,14 @@ flamegraph.pl --title "EMANE N=16 shared-channel saturation (130 Mbps delivered,
 
 结论：MTU 9000 完全消除了 OTA IP 分片/重组（分片计数清零，`InReceives` 约减半）；N=16 已达协议饱和，收益体现为 emane CPU 降低约 7.2%；N=24 接近 CPU 饱和，收益转化为聚合吞吐 +2.3%、每对打满率 95.1% → 97.3%，公平性与共享信道语义不变。仅改变 OTA 传输层 IP 分片，不改变 EMANE OTA 载荷和无线信道模型。
 
+### 3.6 NEMQueuedLayer 入队与唤醒路径优化
+
+针对 3.4 节中最大的用户态热点 `NEMQueuedLayer::processWorkQueue`，在保持共享信道语义不变的前提下优化 eventfd 唤醒合并、worker 批量排空、队列/回调对象复用以及参数拷贝（`zbdhz/emane` 分支 `perf/nemqueuedlayer-enqueue-wakeup`，提交 `decbea5`）。
+
+同时用 `perf stat`（task-clock/cycles/instructions）+ 多轮交替 A/B 稳定度量：N=16（3 轮）emane CPU **9.270 → 8.856 cores（-4.47%）**、cycles **-4.77%**；N=24（2 轮）emane CPU **18.663 → 17.947 cores（-3.84%）**、cycles **-4.04%**；吞吐、丢包与公平性持平。完成后端 eventfd 写入次数下降约 23.4%，说明低负载下队列常为空，剩余唤醒开销需要自适应 spin/futex 才能继续降低。
+
+详细改动、测量方法与原始结果见 [nemqueuedlayer-optimization.md](nemqueuedlayer-optimization.md)。
+
 ## 4. 改进方向
 
 1. **基准测试方法**：将仿真容器（emane）与业务/打流容器（biz/iperf3）分 cpuset，避免 RT 抢占把发送端饿死；统计口径使用“实际交付吞吐 vs 单对饱和值”。
@@ -181,4 +189,5 @@ flamegraph.pl --title "EMANE N=16 shared-channel saturation (130 Mbps delivered,
 - `tools/scale-breakdown.bt`：分段时延 eBPF 脚本
 - `tools/breakdown.bt` / `tools/latency.bt`：早期单点时延与五段分解脚本
 - `tools/mtu-test.sh` / `tools/mtu_frag.py`：MTU 1500 vs 9000 对照实验（吞吐、CPU、IP 分片/重组计数）
+- `tools/queue-bench.sh` / `tools/queue-ab.sh` / `tools/bench-metrics.py`：NEMQueuedLayer 优化的稳定 A/B 基准（perf cycles/task-clock + 多轮交替 + 可选 eventfd 计数），详见 [nemqueuedlayer-optimization.md](nemqueuedlayer-optimization.md)
 - 火焰图：[docs/flamegraph-n16.svg](flamegraph-n16.svg)（N=16 饱和流量，perf frame-pointer，24,595 样本）
