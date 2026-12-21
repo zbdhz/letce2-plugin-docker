@@ -12,10 +12,13 @@ TAG=${TAG:-$IMAGE}
 MTU=${MTU:-9000}
 DUR=${DUR:-20}
 BW=${BW:-30M}
+OTA_SHM=${OTA_SHM:-0}
+# 限制实验容器使用的核（例如 "0-38" 把 cpu39 留给 sshd），空 = 不限制
+NODE_CPUSET=${NODE_CPUSET:-}
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 ROOT=$(dirname "$REPO")
-USER_HOME=$(getent passwd "${SUDO_USER:-$USER}" | cut -d: -f6)
+USER_HOME=$(getent passwd "${SUDO_USER:-$(id -un)}" | cut -d: -f6)
 export PATH="$USER_HOME/.local/bin:$PATH"
 export PYTHONPATH="$REPO/src:$ROOT/letce2${PYTHONPATH:+:$PYTHONPATH}"
 
@@ -32,9 +35,9 @@ mkdir -p "$OUT"
 rm -rf "$EXP"
 mkdir -p "$EXP"
 
-python3 - "$REPO/example/ieee80211abg-01/experiment.cfg" "$EXP/experiment.cfg" "$N" "$MTU" "$IMAGE" <<'PY'
-import sys
-src, dst, n, mtu, image = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5]
+python3 - "$REPO/example/ieee80211abg-01/experiment.cfg" "$EXP/experiment.cfg" "$N" "$MTU" "$IMAGE" "$OTA_SHM" "$NODE_CPUSET" <<'PY'
+import os, sys, time
+src, dst, n, mtu, image, ota_shm, cpuset = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7]
 lines = open(src).read().splitlines()
 out = []
 for l in lines:
@@ -43,6 +46,12 @@ for l in lines:
     if l.strip().startswith('@emane_image='):
         l = f'@emane_image={image}'
     out.append(l)
+    if l.strip().startswith('@emane_image='):
+        if ota_shm == '1':
+            out.append('@ota_shm=1')
+            out.append(f'@ota_shm_ns=run-{int(time.time() * 1000)}-{os.getpid()}')
+        if cpuset:
+            out.append(f'@node_cpuset={cpuset}')
     if mtu != '1500' and l.strip().startswith('@bridge.0.ipv4='):
         out.append(f'@bridge.0.mtu={mtu}')
 out.append('')
@@ -67,6 +76,10 @@ PY
 
 cp "$REPO/example/ieee80211abg-01/letce2.cfg" "$EXP/letce2.cfg"
 cd "$EXP"
+
+if [ "$OTA_SHM" = "1" ]; then
+  rm -f /dev/shm/emane_shm_mcast_* 2>/dev/null || true
+fi
 
 echo "=== [$TAG n=$N] build image=$IMAGE mtu=$MTU ==="
 letce2 docker build >/dev/null
@@ -135,6 +148,10 @@ for p in "${pids[@]}"; do wait "$p" || true; done
 
 python3 "$REPO/tools/mtu_frag.py" "$N" | tee "$OUT/frag-after.txt"
 letce2 docker stop >/dev/null || true
+
+if [ "$OTA_SHM" = "1" ]; then
+  rm -f /dev/shm/emane_shm_mcast_* 2>/dev/null || true
+fi
 
 echo "=== [$TAG n=$N] done ==="
 python3 "$REPO/tools/bench-metrics.py" "$OUT" "$TAG" "$N" "$DUR" "$IMAGE" "$PROCS"

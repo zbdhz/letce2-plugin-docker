@@ -12,6 +12,7 @@ ROUNDS=${ROUNDS:-3}
 DUR=${DUR:-20}
 BW=${BW:-30M}
 MTU=${MTU:-9000}
+OTA_SHM=${OTA_SHM:-0}
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 ROOT=$(dirname "$REPO")
@@ -26,6 +27,7 @@ HEADER='tag,image,n,dur,emane_procs,delivered_mbps,min_pair_mbps,max_pair_mbps,l
 echo "$HEADER" > "$CSV"
 
 specs=("$@")
+# OTA_SHM=1 时每个 TAG 可用 "tag=image:shm" 形式指定该轮是否启用共享内存 OTA
 for r in $(seq 1 "$ROUNDS"); do
   order=("${specs[@]}")
   # 偶数轮反转顺序，抵消随时间变化的系统漂移
@@ -35,12 +37,19 @@ for r in $(seq 1 "$ROUNDS"); do
     order=("${rev[@]}")
   fi
   for spec in "${order[@]}"; do
+    # "tag=image" 或 "tag=image:shm"（启用共享内存 OTA）
     tag=${spec%%=*}
     image=${spec#*=}
+    if [[ "$image" == *:shm ]]; then
+      image=${image%:shm}
+      shm=1
+    else
+      shm=0
+    fi
     run_tag="${tag}-r${r}"
-    echo ">>> round $r/$ROUNDS tag=$tag image=$image"
+    echo ">>> round $r/$ROUNDS tag=$tag image=$image ota_shm=$shm"
     OUT="$ROOT/queue-results/ab-n${N}/${run_tag}" \
-      IMAGE="$image" TAG="$tag" MTU="$MTU" DUR="$DUR" BW="$BW" \
+      IMAGE="$image" TAG="$tag" MTU="$MTU" DUR="$DUR" BW="$BW" OTA_SHM="$shm" \
       bash "$REPO/tools/queue-bench.sh" "$N" | tee -a "$ABOUT/run.log" | tee "$ABOUT/last-run.log"
     row=$(tail -n 1 "$ABOUT/last-run.log")
     echo "$row" >> "$CSV"

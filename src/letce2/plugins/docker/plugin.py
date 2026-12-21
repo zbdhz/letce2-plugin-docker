@@ -231,6 +231,18 @@ class Plugin(PluginBase):
             print(f"⚠️  Docker Compose file not found: {compose_file}", file=sys.stderr)
             sys.exit(1)
 
+        # Remove any leftover containers first: a re-run of `start` recreates
+        # persist/ above, and a surviving container would keep its bind mount on
+        # the now-deleted old directory (all log/pid writes silently lost).
+        subprocess.run(['sudo',
+                        'docker',
+                        'compose',
+                        '-f',
+                        str(compose_file),
+                        'down'],
+                       stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+
         try:
             print(f"📦 Starting containers from {compose_file}...")
             subprocess.run(
@@ -275,10 +287,17 @@ class Plugin(PluginBase):
                              'host/bridge',
                              'start'])
 
-            # disable realtime scheduling contraints
-            subprocess.run(['sudo',
-                             'sysctl',
-                             'kernel.sched_rt_runtime_us=-1'])
+            # disable realtime scheduling contraints, except when using the
+            # experimental shared-memory multicast transport (keep RT throttle
+            # enabled so a misbehaving RT thread cannot starve the host).
+            if 'EMANE_SHM_MCAST' in compose_file.read_text():
+                subprocess.run(['sudo',
+                                 'sysctl',
+                                 'kernel.sched_rt_runtime_us=950000'])
+            else:
+                subprocess.run(['sudo',
+                                 'sysctl',
+                                 'kernel.sched_rt_runtime_us=-1'])
 
             subprocess.run(['sudo',
                              'host/control',

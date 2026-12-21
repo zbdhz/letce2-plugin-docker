@@ -9,6 +9,15 @@ from letce2.utils.network import CIDRNotation
 
 # Global default. If letce2 preserves bools, bool works. Otherwise use 0/1.
 enable_biz_container_default = context.get('enable_biz_container', 1)
+ota_shm_enabled = context.get('ota_shm', 0)
+if isinstance(ota_shm_enabled, str):
+    ota_shm_enabled = ota_shm_enabled.lower() in ('1', 'true', 'on', 'yes')
+else:
+    ota_shm_enabled = bool(ota_shm_enabled)
+ota_shm_ns = context.get('ota_shm_ns', '')
+# Optional: restrict experiment containers to this cpuset, leaving the remaining
+# cores to the host (e.g. a dedicated sshd core). Empty = no restriction.
+node_cpuset = str(context.get('node_cpuset', '') or '').strip()
 
 def _enabled(v):
   # Accept bool or 0/1 (including string '0'/'1'). Keep it minimal on purpose.
@@ -48,11 +57,22 @@ services:
     cap_add:
       - NET_ADMIN
       - SYS_NICE
+% if ota_shm_enabled:
+    ipc: host
+    environment:
+      EMANE_SHM_MCAST: "1"
+% if ota_shm_ns:
+      EMANE_SHM_MCAST_NS: "${ota_shm_ns}"
+% endif
+% endif
     volumes:
       - ${__top_dir}/${node}:/experiment/${node}:ro
       - ${__top_dir}/persist/${node}:/experiment/persist/${node}:rw
       - ${__top_dir}/../antenna-patterns:/experiment/antenna-patterns:ro
     command: ["sleep", "infinity"]
+% if node_cpuset:
+    cpuset: "${node_cpuset}"
+% endif
     networks:
       default: {}
   % for bridge_id, bridge_opts in bridges.get(node, {}).items():
