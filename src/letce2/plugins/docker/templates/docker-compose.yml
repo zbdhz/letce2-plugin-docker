@@ -15,6 +15,13 @@ if isinstance(ota_shm_enabled, str):
 else:
     ota_shm_enabled = bool(ota_shm_enabled)
 ota_shm_ns = context.get('ota_shm_ns', '')
+# Per-node shm namespace override. Lets a single experiment span several
+# hosts when each host runs an emanerelayd bridging its bus to UDP multicast.
+node_ota_shm_ns = {}
+for node, items in __share.items():
+    ns = str(items.get('ota_shm_ns', '') or '').strip()
+    if ns:
+        node_ota_shm_ns[node] = ns
 # Optional: restrict experiment containers to this cpuset, leaving the remaining
 # cores to the host (e.g. a dedicated sshd core). Empty = no restriction.
 node_cpuset = str(context.get('node_cpuset', '') or '').strip()
@@ -44,6 +51,14 @@ for node,items in __share.items():
         m = re.match(r'docker\.interface.(\d+)\.ipv4',k)
         if m:
             bridges[node][m.group(1)]['net'] = CIDRNotation.address(v)
+
+# Relay daemons get static addresses at the top of the OTA subnet so they never
+# collide with node addresses handed out by the experiment config.
+relay_bridge = host_bridge[0].get('name','ota0') if 'ipv4' in host_bridge.get(0, {}) else 'ota1'
+# Hosts .250 and up are reserved for relays; nodes use .1-.249.
+relay_net = CIDRNotation.network(host_bridge[0]['ipv4']).rsplit('.', 1)[0] if 'ipv4' in host_bridge.get(0, {}) else '10.100.0'
+_relay_ns = sorted(set(node_ota_shm_ns.values()) | ({ota_shm_ns} if ota_shm_ns else set()))
+relay_addrs = [(ns, f'{relay_net}.{250 + i}') for i, ns in enumerate(_relay_ns, start=1)]
 %>
 
 services:
@@ -61,8 +76,8 @@ services:
     ipc: host
     environment:
       EMANE_SHM_MCAST: "1"
-% if ota_shm_ns:
-      EMANE_SHM_MCAST_NS: "${ota_shm_ns}"
+% if node_ota_shm_ns.get(node, ota_shm_ns):
+      EMANE_SHM_MCAST_NS: "${node_ota_shm_ns.get(node, ota_shm_ns)}"
 % endif
 % endif
     volumes:
@@ -97,6 +112,25 @@ services:
   % endif
   % endif
 % endfor
+
+% if ota_shm_enabled and context.get('ota_relay', 0):
+% for ns, relay_ip in relay_addrs:
+  relay-${ns}:
+    image: ${emane_image}
+    container_name: letce2-relay-${ns}
+    init: true
+    ipc: host
+    cap_add:
+      - NET_ADMIN
+    environment:
+      EMANE_SHM_MCAST: "1"
+      EMANE_SHM_MCAST_NS: "${ns}"
+    command: ["emanerelayd", "-l", "3", "224.1.2.8:45702"]
+    networks:
+      ${relay_bridge}:
+        ipv4_address: ${relay_ip}
+% endfor
+% endif
 
 networks:
 % for bridge_id, bridge_opts in host_bridge.items():
